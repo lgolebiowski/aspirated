@@ -1,0 +1,202 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CI/CD for the turborepo monorepo (pnpm + Turborepo + Next.js + Docker/GHCR)
+#
+#   PR           → lint, types, format, audit, dependency review,
+#                  Docker build + Trivy scan for each app (nothing pushed)
+#   push to main → all of the above + push to GHCR, SBOM, provenance, cosign
+#   tag v*.*.*   → same, plus semver image tags (1.2.3, 1.2)
+#
+# Deploy jobs come next — this file stops after the image is published.
+# ─────────────────────────────────────────────────────────────────────────────
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Cancel superseded PR runs; never cancel main/tag runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Least privilege by default — jobs opt in to more.
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  NODE_VERSION: "26"
+  # Optional Turborepo remote cache: add secret TURBO_TOKEN + variable TURBO_TEAM.
+  TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+  TURBO_TEAM: ${{ vars.TURBO_TEAM }}
+
+jobs:
+  # ── 1. Static checks across the whole monorepo ────────────────────────────
+  quality:
+    name: Lint, types & format
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Format check
+        run: pnpm exec prettier --check "**/*.{ts,tsx,md}"
+      # next.config has ignoreBuildErrors: true, so this is the ONLY type gate.
+      - name: Lint & type-check (turbo, cached)
+        run: pnpm turbo run lint check-types
+
+  # ── 2. Dependency supply-chain checks ─────────────────────────────────────
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # dependency-review comments on the PR
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          install: "false" # audit reads the lockfile only
+      - run: pnpm audit --prod --audit-level=high
+      - name: Dependency review (new deps in this PR)
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
+
+  # ── 3. Docker: build → scan → push → sign, once per app ───────────────────
+  docker:
+    name: Docker (${{ matrix.app }})
+    needs: [quality, audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false # one app's failure shouldn't hide the other's result
+      matrix:
+        app: [web, docs]
+    permissions:
+      contents: read
+      packages: write # push to GHCR
+      security-events: write # Trivy SARIF → Security tab
+      id-token: write # keyless cosign signing (OIDC)
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Image name (GHCR needs lowercase)
+        id: vars
+        run: echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}/${{ matrix.app }}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Tags & OCI labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.vars.outputs.image }}
+          tags: |
+            type=ref,event=pr
+            type=sha
+            type=raw,value=edge,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      # 3a. Build locally (not pushed) so we can scan BEFORE publishing.
+      - name: Build image for scanning
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: APP=${{ matrix.app }}
+          secrets: turbo_token=${{ secrets.TURBO_TOKEN }}
+          load: true
+          tags: local/${{ matrix.app }}:scan
+          # One cache per app — otherwise web and docs overwrite each other's cache.
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,scope=${{ matrix.app }},mode=max
+
+      # Pinned to v0.36.0 on purpose: in March 2026, 76 of trivy-action's old tags
+      # (0.0.1–0.34.2) were force-pushed to credential-stealing malware. See
+      # GHSA-69fq-xp46-6x23. Tags can be moved; commit SHAs can't — pin every
+      # action to a SHA (e.g. run `pinact run` locally) before relying on this.
+      - name: Trivy scan → SARIF
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local/${{ matrix.app }}:scan
+          format: sarif
+          output: trivy-${{ matrix.app }}.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+
+      - name: Upload scan to Security tab
+        if: always() && github.event.pull_request.head.repo.fork != true
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-${{ matrix.app }}.sarif
+          category: trivy-${{ matrix.app }}
+
+      - name: Trivy gate (fail on fixable CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local/${{ matrix.app }}:scan
+          format: table
+          exit-code: "1"
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+
+      # 3b. Publish — only for main and tags, never for PRs.
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push (reuses the cache from 3a)
+        id: push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: APP=${{ matrix.app }}
+          secrets: turbo_token=${{ secrets.TURBO_TOKEN }}
+          # amd64 only: building Next.js for arm64 under QEMU emulation is slow (10+ min).
+          # Add linux/arm64 (+ docker/setup-qemu-action) if you deploy to ARM servers.
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,scope=${{ matrix.app }},mode=max
+          provenance: mode=max # SLSA provenance attestation
+          sbom: true # SBOM attached to the image
+
+      - uses: sigstore/cosign-installer@v3
+        if: github.event_name != 'pull_request'
+
+      - name: Sign image (keyless, by digest)
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ steps.vars.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Job summary
+        if: github.event_name != 'pull_request'
+        run: |
+          {
+            echo "### 🐳 ${{ matrix.app }} published"
+            echo "\`${{ steps.vars.outputs.image }}@${{ steps.push.outputs.digest }}\`"
+            echo
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
