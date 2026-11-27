@@ -18,8 +18,7 @@ jobs:
           node-version: ${{env.NODE_VERSION}}
           cache: pnpm
           # NPM -> npm ci
-      - name: Lint
-
-        run: pnpm run lint
       - name: Format
-        run:
+        run: pnpm exec prettier --check "**/*.{ts,tsx,md}"
+      - name: Lint
+        run: pnpm turbo run lint check-types
